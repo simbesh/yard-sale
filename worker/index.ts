@@ -1,13 +1,20 @@
 import { Buffer } from "node:buffer";
-import { desc, eq, inArray, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/d1";
-import type { AgentRunEvent, AgentRunHistory, AnalysisResponse, Comparable, DetectedItem, HistoryPage, Stats } from "../src/types";
+import { desc, eq, sql } from "drizzle-orm";
+import type { openDatabase } from "./db";
+import type { AgentRunEvent, AgentRunHistory, AnalysisResponse, DetectedItem, HistoryPage, Stats } from "../src/types";
 import { HISTORY_PAGE_SIZE, HistoryQueryError, historyQuery } from "./history";
-import { AGENT_INSTRUCTIONS, analyzeFrame, buildAgentInputText } from "./agent";
-import { appStats, frameRuns, items, scanSessions, valuationSources } from "./db/schema";
+import { AGENT_INSTRUCTIONS, analyzeFrame, AnalysisError } from "./agent";
+import { appStats, frames, frameRuns, items, scanSessions } from "./db/schema";
 import { fingerprintSimilarity, normalizeFingerprint } from "./normalize";
 
 const MAX_FRAME_BYTES = 2_500_000;
+
+export type Env = {
+  db: ReturnType<typeof openDatabase>;
+  apiKey: string;
+  model: string;
+  analyze?: typeof analyzeFrame;
+};
 
 class HttpError extends Error {
   constructor(
@@ -24,11 +31,11 @@ export default {
 
     try {
       if (request.method === "GET" && url.pathname === "/api/health") {
-        return Response.json({ ok: true, model: env.OPENAI_MODEL });
+        return Response.json({ ok: true, model: env.model, configured: Boolean(env.apiKey) });
       }
 
       if (request.method === "GET" && url.pathname === "/api/stats") {
-        return Response.json(await getStats(env));
+        return Response.json(getStats(env));
       }
 
       if (request.method === "GET" && url.pathname === "/api/items") {
@@ -66,29 +73,29 @@ export default {
       }
 
       if (request.method === "GET" && url.pathname.startsWith("/api/thumbnails/")) {
-        return await serveThumbnail(url, env);
+        return serveThumbnail(url, env);
       }
 
       return Response.json({ error: "Not found" }, { status: 404 });
     } catch (error) {
-      const status = error instanceof HttpError ? error.status : error instanceof HistoryQueryError ? 400 : 500;
-      const message = error instanceof Error ? error.message : "Unexpected error";
-      console.error(JSON.stringify({ message: "request failed", path: url.pathname, status, error: message }));
+      const status = error instanceof HttpError ? error.status : error instanceof HistoryQueryError || error instanceof URIError ? 400 : error instanceof AnalysisError ? 502 : 500;
+      const message = status === 500 ? "Internal server error" : error instanceof Error ? error.message : "Request failed";
+      console.error("Request failed", request.method, status, message);
       return Response.json({ error: message }, { status });
     }
   },
-} satisfies ExportedHandler<Env>;
+};
 
 async function createSession(request: Request, env: Env): Promise<Response> {
-  const body = await request.json<unknown>();
-  if (!isRecord(body) || typeof body.id !== "string") {
+  const body = await request.json().catch(() => null);
+  if (!isRecord(body) || typeof body.id !== "string" || !body.id || body.id.length > 128) {
     throw new HttpError(400, "A session id is required.");
   }
 
   const sourceType = body.sourceType === "video" || body.sourceType === "image" ? body.sourceType : "camera";
   const sourceName = typeof body.sourceName === "string" ? body.sourceName.slice(0, 240) : null;
   const startedAt = new Date().toISOString();
-  const db = drizzle(env.DB);
+  const { db } = env;
 
   await db
     .insert(scanSessions)
@@ -99,24 +106,22 @@ async function createSession(request: Request, env: Env): Promise<Response> {
 }
 
 async function analyzeRequest(request: Request, env: Env): Promise<Response> {
-  if (!env.OPENAI_API_KEY || env.OPENAI_API_KEY === "your_openai_api_key_here") {
-    throw new HttpError(503, "Add your OpenAI API key to .dev.vars before scanning.");
-  }
+  if (!env.apiKey) throw new HttpError(503, "Set the OpenRouter key on the server to enable scanning.");
 
   const started = Date.now();
-  const form = await request.formData();
+  const form = await request.formData().catch(() => { throw new HttpError(400, "Invalid form data."); });
   const image = form.get("image");
   const sessionId = form.get("sessionId");
   const capturedAtValue = form.get("capturedAt");
   const findCriteriaValue = form.get("findCriteria");
 
-  if (!(image instanceof File) || !image.type.startsWith("image/")) {
+  if (!(image instanceof File) || !["image/jpeg", "image/webp"].includes(image.type) || !image.size) {
     throw new HttpError(400, "A JPEG or WebP frame is required.");
   }
   if (image.size > MAX_FRAME_BYTES) {
     throw new HttpError(413, "Frame exceeds the 2.5 MB limit.");
   }
-  if (typeof sessionId !== "string" || !sessionId) {
+  if (typeof sessionId !== "string" || !sessionId || sessionId.length > 128) {
     throw new HttpError(400, "A session id is required.");
   }
   if (findCriteriaValue !== null && typeof findCriteriaValue !== "string") {
@@ -130,263 +135,92 @@ async function analyzeRequest(request: Request, env: Env): Promise<Response> {
       : new Date().toISOString();
   const frameId = crypto.randomUUID();
   const extension = image.type === "image/webp" ? "webp" : "jpg";
-  const thumbnailKey = `frames/${sessionId}/${frameId}.${extension}`;
+  const thumbnailKey = `frames/${frameId}.${extension}`;
   const bytes = await image.arrayBuffer();
   const imageDataUrl = `data:${image.type};base64,${Buffer.from(bytes).toString("base64")}`;
-  const db = drizzle(env.DB);
+  const { db } = env;
 
   await db
     .insert(scanSessions)
     .values({ id: sessionId, sourceType: "camera", sourceName: null, startedAt: capturedAt })
     .onConflictDoNothing();
-  await env.THUMBNAILS.put(thumbnailKey, bytes, {
-    httpMetadata: { contentType: image.type, cacheControl: "private, max-age=31536000, immutable" },
+  const result = await (env.analyze ?? analyzeFrame)({
+    apiKey: env.apiKey, model: env.model, imageDataUrl, findCriteria,
   });
-
-  try {
-    const result = await analyzeFrame({
-      apiKey: env.OPENAI_API_KEY,
-      model: env.OPENAI_MODEL,
-      imageDataUrl,
-      db,
-      sessionId,
-      findCriteria,
-      ebayCredentials:
-        env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET
-          ? { clientId: env.EBAY_CLIENT_ID, clientSecret: env.EBAY_CLIENT_SECRET }
-          : undefined,
-    });
+  return db.transaction((tx) => {
     const detectedItems: DetectedItem[] = [];
-    const knownFingerprints = await db
+    const knownFingerprints = tx
       .select({ id: items.id, fingerprint: items.fingerprint })
       .from(items)
       .orderBy(desc(items.lastSeenAt))
-      .limit(250);
+      .limit(250).all();
 
     for (const candidate of result.analysis.items) {
       const proposedFingerprint = normalizeFingerprint(candidate.fingerprint || candidate.name);
       if (!proposedFingerprint) continue;
-
-      const lunaMatch = candidate.previousMatchId
-        ? knownFingerprints.find((known) => known.id === candidate.previousMatchId)
-        : undefined;
       const fingerprintFallback = knownFingerprints
         .map((known) => ({ ...known, score: fingerprintSimilarity(proposedFingerprint, known.fingerprint) }))
         .filter((known) => known.score >= 0.72)
         .sort((left, right) => right.score - left.score)[0];
-      const previousMatch = lunaMatch ?? fingerprintFallback;
-      const fingerprint = previousMatch?.fingerprint ?? proposedFingerprint;
-
-      const proposedId = crypto.randomUUID();
-      const [saved] = await db
-        .insert(items)
-        .values({
-          id: proposedId,
-          scanSessionId: sessionId,
-          fingerprint,
-          name: candidate.name,
-          category: candidate.category,
-          brand: candidate.brand,
-          model: candidate.model,
-          description: candidate.description,
-          condition: candidate.condition,
-          confidence: candidate.confidence,
-          observedPriceCents: candidate.observedPriceCents,
-          currency: candidate.currency,
-          estimatedLowCents: candidate.estimatedLowCents,
-          estimatedHighCents: candidate.estimatedHighCents,
-          retailPriceCents: candidate.retailPriceCents,
-          activePriceCents: candidate.activePriceCents,
-          soldPriceCents: candidate.soldPriceCents,
-          valueSummary: candidate.valueSummary,
-          thumbnailKey,
-          boxXMin: candidate.boundingBox.xMin,
-          boxYMin: candidate.boundingBox.yMin,
-          boxXMax: candidate.boundingBox.xMax,
-          boxYMax: candidate.boundingBox.yMax,
-          rawJson: JSON.stringify(candidate),
-          firstSeenAt: capturedAt,
-          lastSeenAt: capturedAt,
-          seenCount: 1,
-        })
+      const fingerprint = fingerprintFallback?.fingerprint ?? proposedFingerprint;
+      const id = crypto.randomUUID();
+      const { boundingBox, ...details } = candidate;
+      const values = {
+        ...details, fingerprint, scanSessionId: sessionId, currency: "AUD",
+        thumbnailKey, lastSeenAt: capturedAt, rawJson: JSON.stringify(candidate),
+        boxXMin: boundingBox.xMin, boxYMin: boundingBox.yMin, boxXMax: boundingBox.xMax, boxYMax: boundingBox.yMax,
+      };
+      const saved = tx.insert(items)
+        .values({ ...values, id, firstSeenAt: capturedAt, seenCount: 1 })
         .onConflictDoUpdate({
           target: items.fingerprint,
-          set: {
-            name: candidate.name,
-            category: candidate.category,
-            brand: candidate.brand,
-            model: candidate.model,
-            description: candidate.description,
-            condition: candidate.condition,
-            confidence: candidate.confidence,
-            observedPriceCents: candidate.observedPriceCents,
-            currency: candidate.currency,
-            estimatedLowCents: candidate.estimatedLowCents,
-            estimatedHighCents: candidate.estimatedHighCents,
-            retailPriceCents: candidate.retailPriceCents,
-            activePriceCents: candidate.activePriceCents,
-            soldPriceCents: candidate.soldPriceCents,
-            valueSummary: candidate.valueSummary,
-            thumbnailKey,
-            boxXMin: candidate.boundingBox.xMin,
-            boxYMin: candidate.boundingBox.yMin,
-            boxXMax: candidate.boundingBox.xMax,
-            boxYMax: candidate.boundingBox.yMax,
-            rawJson: JSON.stringify(candidate),
-            lastSeenAt: capturedAt,
-            seenCount: sql`${items.seenCount} + 1`,
-          },
-        })
-        .returning();
-      if (!saved) throw new Error("D1 did not return the saved item.");
-      const id = saved.id;
-      const firstSeenAt = saved.firstSeenAt;
-      const seenCount = saved.seenCount;
-      const duplicate = proposedId !== id;
-      if (!duplicate) knownFingerprints.push({ id, fingerprint });
-
-      const comparableRows = candidate.comparables.map((comparable) => ({
-        id: crypto.randomUUID(),
-        itemId: id,
-        sourceType: comparable.type,
-        title: comparable.title,
-        url: comparable.url,
-        priceCents: comparable.priceCents,
-        currency: comparable.currency,
-        capturedAt,
-      }));
-      if (comparableRows.length > 0) {
-        await db.insert(valuationSources).values(comparableRows);
-      }
-
-      detectedItems.push({
-        id,
-        scanSessionId: sessionId,
-        fingerprint,
-        name: candidate.name,
-        category: candidate.category,
-        brand: candidate.brand,
-        model: candidate.model,
-        description: candidate.description,
-        condition: candidate.condition,
-        confidence: candidate.confidence,
-        observedPriceCents: candidate.observedPriceCents,
-        currency: candidate.currency,
-        estimatedLowCents: candidate.estimatedLowCents,
-        estimatedHighCents: candidate.estimatedHighCents,
-        retailPriceCents: candidate.retailPriceCents,
-        activePriceCents: candidate.activePriceCents,
-        soldPriceCents: candidate.soldPriceCents,
-        valueSummary: candidate.valueSummary,
-        thumbnailUrl: `/api/thumbnails/${thumbnailKey}`,
-        boundingBox: candidate.boundingBox,
-        firstSeenAt,
-        lastSeenAt: capturedAt,
-        seenCount,
-        duplicate,
-        comparables: candidate.comparables,
-      });
+          set: { ...values, seenCount: sql`${items.seenCount} + 1` },
+        }).returning().get();
+      if (saved.id === id) knownFingerprints.push({ id, fingerprint });
+      detectedItems.push(toItem(saved));
     }
 
-    if (detectedItems.length === 0) {
-      await env.THUMBNAILS.delete(thumbnailKey);
+    if (detectedItems.length) {
+      tx.insert(frames).values({ key: thumbnailKey, bytes: Buffer.from(bytes), mime: image.type }).run();
     }
-
     const latencyMs = Date.now() - started;
     const completedAt = new Date().toISOString();
-    if (detectedItems.length === 0) {
-      console.info(
-        JSON.stringify({
-          message: "frame analysis returned no items",
-          frameId,
-          sessionId,
-          capturedAt,
-          latencyMs,
-          model: env.OPENAI_MODEL,
-          modelCalls: result.modelCalls,
-          searchesPerformed: result.searchesPerformed,
-        }),
-      );
-    }
-    await db.insert(frameRuns).values({
-      id: frameId,
-      scanSessionId: sessionId,
-      thumbnailKey,
-      capturedAt,
-      completedAt,
-      latencyMs,
-      itemCount: detectedItems.length,
-      modelCalls: result.modelCalls,
-      searchesPerformed: result.searchesPerformed,
-      model: env.OPENAI_MODEL,
-      instructions: result.audit.instructions,
-      inputJson: JSON.stringify(result.audit.input),
-      eventsJson: JSON.stringify(result.audit.events),
-      rawResponsesJson: JSON.stringify(result.audit.rawResponses),
-      outputJson: JSON.stringify(result.audit.output),
-      usageJson: JSON.stringify(result.audit.usage),
+    tx.insert(frameRuns).values({
+      id: frameId, scanSessionId: sessionId, thumbnailKey, capturedAt, completedAt, latencyMs,
+      itemCount: detectedItems.length, modelCalls: 1, searchesPerformed: 0, model: env.model,
+      instructions: AGENT_INSTRUCTIONS,
+      inputJson: JSON.stringify(result.input),
+      eventsJson: JSON.stringify([{ sequence: 0, type: "analysis", title: "OpenRouter", data: { provider: result.provider } }]),
+      rawResponsesJson: "[]",
+      outputJson: JSON.stringify(result.analysis),
+      usageJson: JSON.stringify(result.usage ?? null),
       status: "completed",
-      error: null,
-    });
-    await incrementStats(env, {
-      frames: 1,
-      items: detectedItems.length,
-      searches: result.searchesPerformed,
-      modelCalls: result.modelCalls,
-    });
-
+    }).run();
+    tx.insert(appStats).values({
+      id: 1, framesProcessed: 1, itemsIdentified: detectedItems.length, modelCalls: 1, lastUpdated: completedAt,
+    }).onConflictDoUpdate({
+      target: appStats.id,
+      set: {
+        framesProcessed: sql`${appStats.framesProcessed} + 1`,
+        itemsIdentified: sql`${appStats.itemsIdentified} + ${detectedItems.length}`,
+        modelCalls: sql`${appStats.modelCalls} + 1`, lastUpdated: completedAt,
+      },
+    }).run();
     const response: AnalysisResponse = {
-      frameId,
-      items: detectedItems,
-      stats: await getStats(env),
-      run: { latencyMs, modelCalls: result.modelCalls, searchesPerformed: result.searchesPerformed },
+      frameId, items: detectedItems, stats: getStats(env),
+      run: { latencyMs, modelCalls: 1, searchesPerformed: 0 },
     };
     return Response.json(response);
-  } catch (error) {
-    const latencyMs = Date.now() - started;
-    const completedAt = new Date().toISOString();
-    const message = error instanceof Error ? error.message : "Frame analysis failed";
-    await Promise.all([
-      db.insert(frameRuns).values({
-        id: frameId,
-        scanSessionId: sessionId,
-        thumbnailKey,
-        capturedAt,
-        completedAt,
-        latencyMs,
-        itemCount: 0,
-        modelCalls: 0,
-        searchesPerformed: 0,
-        model: env.OPENAI_MODEL,
-        instructions: AGENT_INSTRUCTIONS,
-        inputJson: JSON.stringify({
-          role: "user",
-          content: [
-            { type: "input_text", text: buildAgentInputText(findCriteria) },
-            { type: "input_image", image: "[frame stored in R2]", detail: "high" },
-          ],
-        }),
-        eventsJson: "[]",
-        rawResponsesJson: "[]",
-        outputJson: "null",
-        usageJson: "null",
-        status: "failed",
-        error: message.slice(0, 1000),
-      }),
-      incrementStats(env, { frames: 1, items: 0, searches: 0, modelCalls: 0 }),
-      env.THUMBNAILS.delete(thumbnailKey),
-    ]);
-    throw error;
-  }
+  });
 }
 
 async function getItems(env: Env, params: URLSearchParams): Promise<HistoryPage> {
-  const db = drizzle(env.DB);
+  const { db } = env;
   const rows = await historyQuery(db, params);
   const page = rows.slice(0, HISTORY_PAGE_SIZE);
   const last = page.at(-1);
   return {
-    items: await hydrateItems(env, page),
+    items: page.map(toItem),
     nextCursor: rows.length > HISTORY_PAGE_SIZE && last
       ? JSON.stringify({ lastSeenAt: last.lastSeenAt, id: last.id })
       : null,
@@ -394,51 +228,22 @@ async function getItems(env: Env, params: URLSearchParams): Promise<HistoryPage>
 }
 
 async function deleteItem(env: Env, itemId: string): Promise<{ deletedId: string }> {
-  const db = drizzle(env.DB);
-  const storedItem = await db
-    .select({ id: items.id, thumbnailKey: items.thumbnailKey })
-    .from(items)
-    .where(eq(items.id, itemId))
-    .limit(1)
-    .then((rows) => rows[0]);
-  if (!storedItem) throw new HttpError(404, "Find not found.");
-
-  await db.delete(items).where(eq(items.id, itemId));
-  const thumbnailStillUsed = await db
-    .select({ id: items.id })
-    .from(items)
-    .where(eq(items.thumbnailKey, storedItem.thumbnailKey))
-    .limit(1)
-    .then((rows) => rows.length > 0);
-  if (!thumbnailStillUsed) await deleteThumbnailKeys(env, [storedItem.thumbnailKey]);
-
+  const { db } = env;
+  const deleted = db.delete(items).where(eq(items.id, itemId)).returning({ id: items.id }).get();
+  if (!deleted) throw new HttpError(404, "Find not found.");
   return { deletedId: itemId };
 }
 
 async function deleteAllItems(env: Env): Promise<{ deleted: number }> {
-  const db = drizzle(env.DB);
-  const storedItems = await db.select({ id: items.id, thumbnailKey: items.thumbnailKey }).from(items);
-  await db.delete(items);
-  await deleteThumbnailKeys(env, [...new Set(storedItems.map((item) => item.thumbnailKey))]);
-  return { deleted: storedItems.length };
-}
-
-async function deleteThumbnailKeys(env: Env, keys: string[]): Promise<void> {
-  try {
-    for (let index = 0; index < keys.length; index += 1_000) {
-      await env.THUMBNAILS.delete(keys.slice(index, index + 1_000));
-    }
-  } catch (error) {
-    console.error(JSON.stringify({
-      message: "thumbnail cleanup failed after deleting finds",
-      keys: keys.length,
-      error: error instanceof Error ? error.message : "Unknown R2 error",
-    }));
-  }
+  return env.db.transaction((tx) => {
+    const deleted = tx.delete(items).returning({ id: items.id }).all().length;
+    tx.delete(frameRuns).run();
+    return { deleted };
+  });
 }
 
 async function getFrameItems(env: Env, itemId: string): Promise<DetectedItem[]> {
-  const db = drizzle(env.DB);
+  const { db } = env;
   const selected = await db.select().from(items).where(eq(items.id, itemId)).limit(1).then((rows) => rows[0]);
   if (!selected) throw new HttpError(404, "Find not found.");
   const rows = await db
@@ -446,11 +251,11 @@ async function getFrameItems(env: Env, itemId: string): Promise<DetectedItem[]> 
     .from(items)
     .where(eq(items.thumbnailKey, selected.thumbnailKey))
     .orderBy(desc(items.lastSeenAt));
-  return hydrateItems(env, rows);
+  return rows.map(toItem);
 }
 
 async function getAgentRunForItem(env: Env, itemId: string): Promise<AgentRunHistory> {
-  const db = drizzle(env.DB);
+  const { db } = env;
   const selected = await db
     .select({ thumbnailKey: items.thumbnailKey })
     .from(items)
@@ -492,33 +297,8 @@ async function getAgentRunForItem(env: Env, itemId: string): Promise<AgentRunHis
   };
 }
 
-async function hydrateItems(env: Env, rows: Array<typeof items.$inferSelect>): Promise<DetectedItem[]> {
-  const db = drizzle(env.DB);
-  const ids = rows.map((row) => row.id);
-  const sources =
-    ids.length === 0
-      ? []
-      : await db
-          .select()
-          .from(valuationSources)
-          .where(inArray(valuationSources.itemId, ids))
-          .orderBy(desc(valuationSources.capturedAt));
-  const sourceMap = new Map<string, Comparable[]>();
-  for (const source of sources) {
-    const comparables = sourceMap.get(source.itemId) ?? [];
-    if (comparables.length < 8) {
-      comparables.push({
-        title: source.title,
-        url: source.url,
-        priceCents: source.priceCents,
-        currency: source.currency,
-        type: source.sourceType,
-      });
-      sourceMap.set(source.itemId, comparables);
-    }
-  }
-
-  return rows.map((row) => ({
+function toItem(row: typeof items.$inferSelect): DetectedItem {
+  return {
     id: row.id,
     scanSessionId: row.scanSessionId,
     fingerprint: row.fingerprint,
@@ -546,47 +326,21 @@ async function hydrateItems(env: Env, rows: Array<typeof items.$inferSelect>): P
     lastSeenAt: row.lastSeenAt,
     seenCount: row.seenCount,
     duplicate: row.seenCount > 1,
-    comparables: sourceMap.get(row.id) ?? [],
-  }));
+    comparables: [],
+  };
 }
 
-async function serveThumbnail(url: URL, env: Env): Promise<Response> {
+function serveThumbnail(url: URL, env: Env): Response {
   const key = decodeURIComponent(url.pathname.slice("/api/thumbnails/".length));
-  if (!key.startsWith("frames/") || key.includes("..")) {
-    throw new HttpError(400, "Invalid thumbnail key.");
-  }
-  const object = await env.THUMBNAILS.get(key);
-  if (!object) throw new HttpError(404, "Thumbnail not found.");
-
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  headers.set("etag", object.httpEtag);
-  headers.set("cache-control", "private, max-age=31536000, immutable");
-  return new Response(object.body, { headers });
+  const frame = env.db.select().from(frames).where(eq(frames.key, key)).get();
+  if (!frame) throw new HttpError(404, "Thumbnail not found.");
+  return new Response(new Uint8Array(frame.bytes), {
+    headers: { "Content-Type": frame.mime, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" },
+  });
 }
 
-async function incrementStats(
-  env: Env,
-  delta: { frames: number; items: number; searches: number; modelCalls: number },
-): Promise<void> {
-  const updatedAt = new Date().toISOString();
-  await env.DB.prepare(
-    `INSERT INTO app_stats (id, frames_processed, items_identified, searches_performed, model_calls, last_updated)
-     VALUES (1, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       frames_processed = frames_processed + excluded.frames_processed,
-       items_identified = items_identified + excluded.items_identified,
-       searches_performed = searches_performed + excluded.searches_performed,
-       model_calls = model_calls + excluded.model_calls,
-       last_updated = excluded.last_updated`,
-  )
-    .bind(delta.frames, delta.items, delta.searches, delta.modelCalls, updatedAt)
-    .run();
-}
-
-async function getStats(env: Env): Promise<Stats> {
-  const db = drizzle(env.DB);
-  const row = await db.select().from(appStats).where(eq(appStats.id, 1)).limit(1).then((rows) => rows[0]);
+function getStats(env: Env): Stats {
+  const row = env.db.select().from(appStats).where(eq(appStats.id, 1)).get();
   return {
     framesProcessed: row?.framesProcessed ?? 0,
     itemsIdentified: row?.itemsIdentified ?? 0,

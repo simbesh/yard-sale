@@ -7,7 +7,6 @@ import {
   ChevronRight,
   CircleDollarSign,
   Download,
-  ExternalLink,
   Gauge,
   History,
   ImageUp,
@@ -30,8 +29,8 @@ const EMPTY_STATS: Stats = {
   modelCalls: 0,
   lastUpdated: null,
 };
-const DEFAULT_MAX_CONCURRENT_FRAMES = 5;
-const MAX_CONCURRENT_FRAMES_SETTING = 100;
+const DEFAULT_MAX_CONCURRENT_FRAMES = 1;
+const MAX_CONCURRENT_FRAMES_SETTING = 4;
 const FIND_CRITERIA_STORAGE_KEY = "yard-sale-find-criteria";
 const FIND_CRITERIA_PRESETS = [
   { label: "Vintage tees", value: "Vintage band tees worth more than $40" },
@@ -104,7 +103,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
   const streamQueueRef = useRef<DetectedItem[]>([]);
   const streamTimerRef = useRef<number | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const scanIntervalSecondsRef = useRef(2);
+  const scanIntervalSecondsRef = useRef(5);
   const [findCriteria, setFindCriteria] = useState(() =>
     window.localStorage.getItem(FIND_CRITERIA_STORAGE_KEY) ?? "",
   );
@@ -123,7 +122,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
   const [selectedCameraId, setSelectedCameraId] = useState("off");
   const [stillPreviewUrl, setStillPreviewUrl] = useState<string | null>(null);
   const [snapshotFlash, setSnapshotFlash] = useState(0);
-  const [scanIntervalSeconds, setScanIntervalSeconds] = useState(2);
+  const [scanIntervalSeconds, setScanIntervalSeconds] = useState(5);
   const [maxConcurrentFrames, setMaxConcurrentFrames] = useState(() => {
     const saved = Number(window.localStorage.getItem("yard-sale-max-concurrent-frames"));
     return Number.isInteger(saved) && saved >= 1 && saved <= MAX_CONCURRENT_FRAMES_SETTING
@@ -304,6 +303,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
         }
         setError(null);
       } catch (frameError) {
+        stopScan();
         setError(frameError instanceof Error ? frameError.message : "Frame analysis failed");
       } finally {
         inFlightRef.current -= 1;
@@ -337,7 +337,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
 
   const beginSession = useCallback(
     async (nextSource: Source, sourceName?: string) => {
-      const id = crypto.randomUUID();
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("");
       const response = await fetch("/api/sessions", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -355,6 +355,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
   const openCamera = async (deviceId?: string): Promise<string> => {
     stopMedia();
     setStillPreviewUrl(null);
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("Live camera needs HTTPS or localhost. You can still upload a photo or video.");
     const videoConstraint = deviceId
       ? { deviceId: { exact: deviceId } }
       : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } };
@@ -491,11 +492,11 @@ export default function App({ children }: { children?: React.ReactNode }) {
     }
   };
 
-  const stopScan = () => {
+  function stopScan() {
     if (intervalRef.current !== null) window.clearInterval(intervalRef.current);
     intervalRef.current = null;
     setScanning(false);
-  };
+  }
 
   function stopMedia() {
     if (intervalRef.current !== null) window.clearInterval(intervalRef.current);
@@ -613,7 +614,6 @@ export default function App({ children }: { children?: React.ReactNode }) {
               </div>
               <Stat label="Frames" value={stats.framesProcessed} />
               <Stat label="Items" value={stats.itemsIdentified} />
-              <Stat label="Searches" value={stats.searchesPerformed} />
               <Stat label="Calls" value={stats.modelCalls} />
             </section>
 
@@ -662,7 +662,6 @@ export default function App({ children }: { children?: React.ReactNode }) {
           <section className="stats-ribbon history-stats" aria-label="Processing statistics">
             <Stat label="Frames" value={stats.framesProcessed} />
             <Stat label="Items" value={stats.itemsIdentified} />
-            <Stat label="Searches" value={stats.searchesPerformed} />
             <Stat label="Calls" value={stats.modelCalls} />
           </section>
           <div className="history-search">
@@ -774,6 +773,7 @@ export default function App({ children }: { children?: React.ReactNode }) {
                 </div>
               </div>
               <div className="settings-range">
+                <p>Each frame goes to OpenRouter and may incur a charge.</p>
                 <label htmlFor="concurrent-processing">
                   <span>Concurrent processing</span>
                   <strong>{maxConcurrentFrames}</strong>
@@ -950,11 +950,11 @@ function ItemCard({
         <p>{item.valueSummary}</p>
         <div className="price-comparison card-prices">
           <div className="price-box resale-price">
-            <span>Resale</span>
+            <span>Est. resale</span>
             <strong>{formatRange(item)}</strong>
           </div>
           <div className="price-box retail-price">
-            <span>Retail</span>
+            <span>Est. retail</span>
             <strong>{item.retailPriceCents === null ? "—" : money(item.retailPriceCents, item.currency)}</strong>
           </div>
         </div>
@@ -1030,7 +1030,6 @@ function ItemDetail({
   const frameListRef = useRef<HTMLDivElement>(null);
   const frameItemRefs = useRef(new Map<string, HTMLButtonElement>());
   const highlightedItemId = hoveredItemId ?? item.id;
-  const marketEvidence = collectMarketEvidence(item);
 
   useEffect(() => {
     if (!hoveredItemId) return;
@@ -1110,35 +1109,8 @@ function ItemDetail({
                 </div>
                 <p>{item.valueSummary}</p>
               </div>
-              <a
-                className="lens-search-link"
-                data-export-exclude
-                href={`https://lens.google.com/uploadbyurl?url=${encodeURIComponent(new URL(item.thumbnailUrl, window.location.origin).href)}`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <Search size={17} /> Search full frame with Google Lens <ExternalLink size={15} />
-              </a>
-              {marketEvidence.length > 0 && (
-                <section className="comparables">
-                  <h3>Sold comps & web results</h3>
-                  {marketEvidence.map((comparable, index) => {
-                    const content = (
-                      <>
-                        <span className={`comp-type ${comparable.type}`}>{comparable.type}</span>
-                        <span>{comparable.title}</span>
-                        <strong>{comparable.priceCents === null ? "—" : money(comparable.priceCents, comparable.currency)}</strong>
-                        {comparable.url && <ExternalLink size={15} />}
-                      </>
-                    );
-                    return comparable.url ? (
-                      <a key={`${comparable.title}-${index}`} href={comparable.url} target="_blank" rel="noreferrer">{content}</a>
-                    ) : (
-                      <div key={`${comparable.title}-${index}`}>{content}</div>
-                    );
-                  })}
-                </section>
-              )}
+              <p>Model estimates in {item.currency}. No live market data.</p>
+              {item.observedPriceCents !== null && <p>Visible tag {money(item.observedPriceCents, item.currency)}</p>}
               <dl className="facts">
                 <div><dt>Brand</dt><dd>{item.brand ?? "Unknown"}</dd></div>
                 <div><dt>Model</dt><dd>{item.model ?? "Unknown"}</dd></div>
@@ -1180,10 +1152,6 @@ function AgentActivity({ itemId }: { itemId: string }) {
           <strong>{data.modelCalls}</strong>
         </div>
         <div>
-          <span>Searches</span>
-          <strong>{data.searchesPerformed}</strong>
-        </div>
-        <div>
           <span>Items</span>
           <strong>{data.itemCount}</strong>
         </div>
@@ -1205,7 +1173,6 @@ function AgentActivity({ itemId }: { itemId: string }) {
         {data.events.length === 0 && <p>No agent events were recorded.</p>}
       </div>
 
-      <AuditBlock title={`Raw model responses · ${data.rawResponses.length}`} value={data.rawResponses} />
       <AuditBlock title="Final structured output" value={data.output} />
       <AuditBlock title="Usage" value={data.usage} />
     </section>
@@ -1330,36 +1297,17 @@ function AnnotatedImage({
 }
 
 function formatRange(item: DetectedItem): string {
-  if (item.estimatedLowCents === null && item.estimatedHighCents === null) return "Value pending";
-  if (item.estimatedLowCents === item.estimatedHighCents || item.estimatedHighCents === null) {
+  if (item.estimatedLowCents === null && item.estimatedHighCents === null) return "Unknown";
+  if (item.estimatedLowCents === null || item.estimatedLowCents === item.estimatedHighCents || item.estimatedHighCents === null) {
     return money(item.estimatedLowCents ?? item.estimatedHighCents ?? 0, item.currency);
   }
   return `${money(item.estimatedLowCents ?? 0, item.currency)}–${money(item.estimatedHighCents, item.currency)}`;
 }
 
-function collectMarketEvidence(item: DetectedItem) {
-  const evidence: Array<{
-    title: string;
-    url: string | null;
-    priceCents: number | null;
-    currency: string;
-    type: "retail" | "active" | "sold" | "web";
-  }> = item.comparables.map((comparable) => ({ ...comparable }));
-  const knownUrls = new Set(evidence.map((entry) => entry.url).filter(Boolean));
-  const markdownLink = /\[([^\]]+)]\((https?:\/\/[^)]+)\)/g;
-  for (const match of item.valueSummary.matchAll(markdownLink)) {
-    const [, title, url] = match;
-    if (!url || knownUrls.has(url)) continue;
-    evidence.push({ title: title || "Web result", url, priceCents: null, currency: item.currency, type: "web" });
-    knownUrls.add(url);
-  }
-  return evidence;
-}
-
 function money(cents: number, currency: string): string {
   return new Intl.NumberFormat(undefined, {
     style: "currency",
-    currency: currency || "USD",
+    currency: currency || "AUD",
     currencyDisplay: "narrowSymbol",
     maximumFractionDigits: cents % 100 === 0 ? 0 : 2,
   }).format(cents / 100);

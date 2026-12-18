@@ -1,20 +1,19 @@
-import { DatabaseSync } from "node:sqlite";
+import { Database } from "bun:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { URL as NodeURL } from "node:url";
-import { drizzle } from "drizzle-orm/d1";
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { drizzle } from "drizzle-orm/bun-sqlite";
+import { beforeEach, afterEach, describe, expect, it } from "bun:test";
 import { HISTORY_PAGE_SIZE, historyQuery } from "./history";
 
 // Execute the production query against SQLite, including the real migrations.
-const queryDb = drizzle({} as D1Database);
-let sqlite: DatabaseSync;
+let sqlite: Database;
 function page(params = new URLSearchParams()) {
-  const query = historyQuery(queryDb, params).toSQL();
-  return sqlite.prepare(query.sql).all(...query.params as string[]);
+  const query = historyQuery(drizzle(sqlite), params).toSQL();
+  return sqlite.query<{ id: string, last_seen_at: string }, string[]>(query.sql).all(...query.params as string[]);
 }
 
 beforeEach(() => {
-  sqlite = new DatabaseSync(":memory:");
+  sqlite = new Database(":memory:");
   const migrations = new NodeURL("../migrations/", import.meta.url);
   for (const file of readdirSync(migrations).filter((file) => file.endsWith(".sql")).sort()) {
     sqlite.exec(readFileSync(new NodeURL(file, migrations), "utf8"));

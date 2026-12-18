@@ -1,0 +1,13 @@
+*
+!package*.json
+!tsconfig*.json
+!index.html
+!vite.config.ts
+!drizzle.config.ts
+!worker/
+!benchmark/
+benchmark/images/
+benchmark/results/
+!src/
+!public/
+!migrations/

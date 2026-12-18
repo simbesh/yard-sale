@@ -1,9 +1,5 @@
 node_modules
 dist
-.wrangler
-.dev.vars
-.dev.vars.*
-!.dev.vars.example
 *.tsbuildinfo
 .DS_Store
 coverage
@@ -25,3 +21,10 @@ coverage
 
 # Source footage is intentionally local and should not be bundled or committed.
 yard-sale-footage/
+
+/build/
+/data/
+/benchmark/images/
+/benchmark/results/
+*.tar
+*.tar.gz

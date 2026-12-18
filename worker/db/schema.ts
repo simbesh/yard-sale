@@ -1,4 +1,4 @@
-import { index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { blob, index, integer, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const scanSessions = sqliteTable("scan_sessions", {
   id: text("id").primaryKey(),
@@ -102,4 +102,10 @@ export const appStats = sqliteTable("app_stats", {
   searchesPerformed: integer("searches_performed").notNull().default(0),
   modelCalls: integer("model_calls").notNull().default(0),
   lastUpdated: text("last_updated"),
+});
+
+export const frames = sqliteTable("frames", {
+  key: text("key").primaryKey(),
+  mime: text("mime").notNull(),
+  bytes: blob("bytes", { mode: "buffer" }).notNull(),
 });

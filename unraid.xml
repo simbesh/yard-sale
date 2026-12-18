@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Container version="2">
+  <Name>yard-sale</Name>
+  <Repository>localhost/yard-sale:local</Repository>
+  <Registry>https://github.com/simbesh/yard-sale</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Project>https://github.com/simbesh/yard-sale</Project>
+  <Overview>Scan garage sale photos and video with OpenRouter. Stores history and frames in local SQLite. Private LAN only. Load the local image before installing.</Overview>
+  <WebUI>http://[IP]:[PORT:8080]/scan</WebUI>
+  <Config Name="Web UI" Target="8080" Default="8787" Mode="tcp" Description="HTTP port" Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/yard-sale" Mode="rw" Description="Writable by UID 99 and GID 100" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/yard-sale</Config>
+  <Config Name="OpenRouter API key" Target="OPENROUTER_API_KEY" Default="" Mode="" Description="Required for analysis. Leave blank for history only." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Vision model" Target="OPENROUTER_MODEL" Default="deepseek/deepseek-v4.1-flash-1214" Mode="" Description="OpenRouter model ID with image input and structured outputs" Type="Variable" Display="always" Required="true" Mask="false">deepseek/deepseek-v4.1-flash-1214</Config>
+</Container>

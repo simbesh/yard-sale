@@ -1,0 +1,13 @@
+services:
+  yard-sale:
+    image: localhost/yard-sale:local
+    pull_policy: never
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8787:8080"
+    volumes:
+      - "${APPDATA:-/mnt/user/appdata/yard-sale}:/data"
+    environment:
+      OPENROUTER_MODEL: "${OPENROUTER_MODEL:-deepseek/deepseek-v4.1-flash-1214}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"

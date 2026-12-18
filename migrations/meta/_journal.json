@@ -29,6 +29,13 @@
       "when": 1787943685377,
       "tag": "0003_serious_colossus",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797584115877,
+      "tag": "0004_local_frames",
+      "breakpoints": true
     }
   ]
 }

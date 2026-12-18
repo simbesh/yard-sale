@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 import { fingerprintSimilarity, normalizeFingerprint } from "./normalize";
 
 describe("normalizeFingerprint", () => {
@@ -6,7 +6,7 @@ describe("normalizeFingerprint", () => {
     expect(normalizeFingerprint("  Sony  Walkman®  WM-FX195! ")).toBe("sony walkman wm fx195");
   });
 
-  it("caps fingerprints before they reach D1", () => {
+  it("caps fingerprints before they reach SQLite", () => {
     expect(normalizeFingerprint("A".repeat(250))).toHaveLength(180);
   });
 

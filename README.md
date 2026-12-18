@@ -1,75 +1,54 @@
-# Yard Sale Gold
+# Yard Sale Gold for Unraid
 
-An installable browser/PWA scanner that samples frames from a live camera or uploaded garage-sale footage, sends them to GPT-5.6 Luna through the OpenAI Agents SDK, values visible items, and streams finds into a mobile-first UI.
+A single-container fork of [Wes Bos’s Yard Sale Gold](https://github.com/wesbos/yard-sale).
+Scan photos, sampled video or a live camera, then browse a searchable history with item boxes, repeat counts and per-frame activity.
 
-## Stack
+The container serves the web app, fonts and API. SQLite stores finds, sampled frames and analysis history under `/data`. The browser sends a compressed frame up to 960 pixels wide and any selection criteria to the server. The server sends those to OpenRouter and its selected model provider. Full videos, filenames, the database and previous scans stay local. Scanning requires internet access and a paid API key. There is no local inference engine.
 
-- React 19 + Vite + TypeScript
-- TanStack Router for URL-driven navigation and TanStack Query for server-state caching
-- Cloudflare Workers and the Cloudflare Vite plugin
-- OpenAI Agents SDK with `gpt-5.6-luna`
-- Drizzle ORM + Cloudflare D1
-- Cloudflare R2 thumbnails
-- Vite PWA service worker and manifest
+Prices are **model estimates in AUD**. The app does not search eBay or verify actual sale prices. This fork removes Cloudflare, the OpenAI Agents SDK, Google Lens and live marketplace integrations.
 
-## Run locally
+## Unraid
 
-1. Copy `.dev.vars.example` to `.dev.vars` and replace the placeholder:
+1. Build for the server architecture, or load the exported amd64 Docker archive. Choose one command.
 
-   ```dotenv
-   OPENAI_API_KEY=your_real_project_key
+   ```sh
+   docker build -t localhost/yard-sale:local .
+   docker load -i yard-sale-unraid-amd64.tar.gz
    ```
 
-2. The checked-in `wrangler.jsonc` targets the author's Cloudflare resources and uses remote D1/R2 bindings. For local development, remove `remote: true` from both bindings. Install dependencies and apply local D1 migrations:
+2. Create a persistent directory writable by UID 99 and GID 100. The default is `/mnt/user/appdata/yard-sale`. Use local storage on the server. Keep the SQLite file off SMB and NFS.
+3. In Docker → Add Container, use the fields below. Alternatively copy [unraid.xml](unraid.xml) to `/boot/config/plugins/dockerMan/templates-user/my-yard-sale.xml` and select it as a user template. The image is locally built and has no remote registry to pull updates from.
 
-   ```bash
-   npm install
-   npm run db:migrate:local
-   ```
+   | Field | Value |
+   | --- | --- |
+   | Repository | `localhost/yard-sale:local` |
+   | Network | Bridge |
+   | Host port → container port | `8787 → 8080/tcp` |
+   | Read/write host path → container path | `/mnt/user/appdata/yard-sale → /data` |
+   | `OPENROUTER_MODEL` | `deepseek/deepseek-v4.1-flash-1214` or `openai/gpt-6-luna` |
+   | `OPENROUTER_API_KEY` | Server-side key. Leave empty to browse history without scanning. |
 
-3. Start the app:
+   To use a file instead, mount a readable key file read-only at `/run/secrets/openrouter` and set `OPENROUTER_API_KEY_FILE` to that container path. This takes precedence over the environment key. Masking a template field only hides it in the UI.
 
-   ```bash
-   npm run dev
-   ```
+4. Open `http://SERVER-IP:8787/scan`. Check `/api/health` for the configured model and key presence. This endpoint does not contact OpenRouter. Try a single uploaded photo first. Live camera access and PWA installation generally require HTTPS or localhost. Uploads work over LAN HTTP.
 
-4. Open `http://127.0.0.1:5173`. Select a camera for live scanning or snapshots, or upload a photo/video. You can keep your own garage-sale clips in the ignored local `yard-sale-footage/` folder; footage is not included in this repository.
+**Keep this on a trusted LAN.** There is no login. Anyone who can reach the service can read or delete finds and spend API credits. Configure authentication and TLS before exposing it publicly. Live sampling defaults to one request in flight every five seconds and pauses on an analysis error. Set an appropriate provider spending limit.
 
-The browser samples compressed frames at a configurable 1–30 second interval and allows up to 100 analyses in flight. Frame images are not bundled with the app.
+### Compose
 
-## Routes and state
+The [Compose file](compose.yaml) uses the same image and data path. Copy `.env.example` to `.env`, edit it locally, and run `docker compose up -d --build` from the checkout. With a preloaded image use `docker compose up -d --no-build`. To back up, stop the container and copy the whole appdata directory. Restore it before starting the container. Startup applies pending migrations automatically. Run only one instance per database.
 
-- `/scan` — camera, snapshots, uploads, and the live findings feed
-- `/history` — saved inventory
-- `/finds/:itemId?from=scan|history` — shareable item detail modal with its originating view preserved
-- `/finds/:itemId/activity?from=scan|history` — the persisted agent activity for the item's latest frame
+### Development
 
-TanStack Query owns remote stats and inventory data. Camera streams, capture timers, in-flight frame work, and the current live feed remain local React state because they are ephemeral browser state.
+Use Node 22.12+ and Bun 1.4.5. The development server binds to loopback by default.
 
-## Useful commands
-
-```bash
-npm test                 # deterministic unit tests
-npm run build            # type-check and production build
-npm run cf-typegen       # regenerate Worker binding types
-npm run db:generate      # generate a migration after schema changes
-npm run db:migrate:local # apply migrations to local D1
+```sh
+npm ci
+npm test
+npm run build
+npm start
 ```
 
-## Agent workflow
+Open `http://127.0.0.1:8080`. Development data defaults to `./data`. For UI hot reload, also run `npm run dev` and open the Vite URL. The API proxy expects port 8080. Run `npm run db:generate` after schema changes.
 
-Each frame starts one bounded agent run. The agent:
-
-1. Identifies distinct sellable objects and reads visible price tags.
-2. Calls `check_previous_scans` against D1 for semantic fingerprint matches.
-3. Searches manufacturers and retailers alongside eBay active listings, using store evidence as the primary retail baseline and eBay as secondary market evidence.
-4. Returns structured retail, active-listing, sold-comparable, and resale-range data.
-5. Returns normalized item coordinates and draws bounding boxes over saved frames.
-6. Persists new or repeated detections atomically. Exact fingerprints are unique, with conservative token-overlap matching to absorb wording changes such as “metal-and-glass console table” versus “glass-top console table.”
-7. Stores a sanitized per-frame audit record containing prompts, ordered run items, tool calls and results, raw model responses, final structured output, and usage. API keys, raw base64 images, encrypted reasoning, and hidden reasoning content are excluded.
-
-The UI reports cumulative frames processed, items identified, searches performed, and underlying model calls. See [FEATURES.md](./FEATURES.md) for live-feed tracking, natural-language filters, eBay integration, and batch processing.
-
-## Cloud deployment
-
-Before deploying your own instance, create a D1 database and R2 bucket, replace the resource names and D1 ID in `wrangler.jsonc`, and replace or remove the author's custom domain in `routes`. Apply remote migrations and set `OPENAI_API_KEY` with `wrangler secret put OPENAI_API_KEY`.
+See [the benchmark guide](benchmark/README.md), [analysis contract](docs/prompt.md) and [suggested improvements](FEATURES.md).

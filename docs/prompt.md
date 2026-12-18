@@ -1,21 +1,9 @@
-# Yard Sale Gold agent contract
+# Frame analysis
 
-The runtime implementation is in `worker/agent.ts`. Its core contract is:
+[worker/agent.ts](../worker/agent.ts) contains the prompt, JSON Schema and validation used by the app and benchmark.
 
-- Inspect one sampled thrift-store or garage-sale frame.
-- Prefer a high-precision shortlist over exhaustive detection; omit uncertain objects rather than guessing.
-- Include only objects that appear to be merchandise and can be identified at a useful, searchable level with at least 0.70 confidence.
-- Exclude people and anything currently worn or carried by them, including clothing, shoes, jewelry, accessories, and bags.
-- Exclude objects merely held or used by a person unless unmistakably being presented for sale.
-- Exclude fixtures, background decor, partial objects, heavily occluded objects, and small or blurry objects unless clearly displayed or tagged for sale.
-- Treat one sellable object as one item rather than returning its components separately.
-- Read visible price tags when possible.
-- Build a stable lowercase identity fingerprint from brand, model, and generic item name, excluding price, condition, and session-specific details.
-- Check each fingerprint against the active session and saved history.
-- Search the web when the item is specific enough to support useful valuation evidence.
-- Keep retail price, active asking prices, and completed-sale evidence semantically distinct.
-- Return integer currency amounts in cents and use `null` when evidence is insufficient.
-- Produce a conservative resale range that accounts for visible condition and uncertainty.
-- Return no items when no sellable object can be identified.
+One request contains one JPEG or WebP frame and an optional selection filter. The model returns up to 12 items with names, descriptions, fingerprints, price estimates in AUD cents and bounding boxes on a 0–1000 scale. Unknown prices are null. The server drops confidence below 0.70 and rejects malformed results, negative prices, inverted ranges and invalid boxes.
 
-Structured output is validated with Zod before persistence. D1 uniqueness is the final authority for exact semantic deduplication, even when multiple frame requests finish concurrently.
+The server matches fingerprints against local history and saves the resulting inventory, usage data, activity and counters in one SQLite transaction. A frame is stored once for all its finds. Replacing or deleting the last reference removes its image. Per-frame activity can still contain earlier item descriptions after an individual deletion. Delete all finds clears the activity records and images, retaining cumulative counters and session metadata.
+
+The app does not persist request headers, base64 inputs, hidden reasoning or the raw provider response. Usage costs, when supplied by OpenRouter, are in USD.

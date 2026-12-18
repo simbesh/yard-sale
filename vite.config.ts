@@ -1,21 +1,19 @@
-import { cloudflare } from "@cloudflare/vite-plugin";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { VitePWA } from "vite-plugin-pwa";
 
 export default defineConfig({
   server: {
-    allowedHosts: ["local.wesbos.com"],
+    proxy: { "/api": "http://127.0.0.1:8080" },
   },
   plugins: [
     react(),
-    cloudflare(),
     VitePWA({
       registerType: "autoUpdate",
       manifest: {
         name: "Yard Sale Gold",
         short_name: "Gold",
-        description: "Spot valuable finds with GPT-5.6 Luna.",
+        description: "Spot valuable finds with a photo.",
         theme_color: "#11110f",
         background_color: "#f4f0e6",
         display: "standalone",
@@ -26,6 +24,7 @@ export default defineConfig({
       },
       workbox: {
         navigateFallback: "/index.html",
+        navigateFallbackDenylist: [/^\/api\//],
         globPatterns: ["**/*.{js,css,html,svg,woff2}"],
       },
     }),

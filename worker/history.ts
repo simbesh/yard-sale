@@ -1,5 +1,5 @@
 import { and, desc, eq, lt, or, sql } from "drizzle-orm";
-import type { drizzle } from "drizzle-orm/d1";
+import type { drizzle } from "drizzle-orm/bun-sqlite";
 import { items } from "./db/schema";
 
 export const HISTORY_PAGE_SIZE = 100;
